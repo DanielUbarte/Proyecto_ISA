@@ -38,7 +38,7 @@ class _TeacherStudentsScreenState extends State<TeacherStudentsScreen> {
 
   Future<void> _loadData() async {
     await _evaluationService.initialize();
-    final students = _studentService.getStudents();
+    final students = await _studentService.fetchStudentsFromBackend();
     final evals = await _evaluationService.getAllEvaluations();
 
     if (mounted) {

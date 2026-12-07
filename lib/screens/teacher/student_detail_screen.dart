@@ -3,6 +3,7 @@ import '../../app/theme.dart';
 import '../../models/academic_evaluation_model.dart';
 import '../../models/student_tracking_model.dart';
 import '../../services/evaluation_storage_service.dart';
+import '../../services/student_tracking_service.dart';
 import '../../widgets/app_logo_leading.dart';
 import 'evaluation_register_screen.dart';
 import 'teacher_evaluations_screen.dart';
@@ -24,22 +25,28 @@ class StudentDetailScreen extends StatefulWidget {
 
 class _StudentDetailScreenState extends State<StudentDetailScreen> {
   final EvaluationStorageService _evaluationService = EvaluationStorageService();
+  final StudentTrackingService _studentService = StudentTrackingService();
 
+  late StudentTrackingModel _student;
   List<AcademicEvaluationModel> _evaluations = [];
   bool _isLoading = true;
 
   @override
   void initState() {
     super.initState();
+    _student = widget.student;
     _loadEvaluations();
   }
 
   Future<void> _loadEvaluations() async {
     await _evaluationService.initialize();
+    final updatedStudent =
+        await _studentService.fetchStudentDetailFromBackend(widget.student.id);
     final evals = await _evaluationService.getEvaluationsForStudent(widget.student.id);
 
     if (mounted) {
       setState(() {
+        if (updatedStudent != null) _student = updatedStudent;
         _evaluations = evals;
         _isLoading = false;
       });
@@ -48,7 +55,7 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final student = widget.student;
+    final student = _student;
     final isInactive = student.status == 'Inactivo';
     final double? average = _evaluations.isNotEmpty
         ? _evaluationService.calculateAverage(_evaluations)

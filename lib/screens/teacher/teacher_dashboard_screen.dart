@@ -42,6 +42,7 @@ class _TeacherDashboardScreenState extends State<TeacherDashboardScreen> {
     _teacher = _authService.currentUser ?? UserModel.mockTeacher();
     await _storageService.initialize();
     await _syncService.initialize();
+    await _studentService.fetchStudentsFromBackend();
 
     final docs = await _storageService.getAllDocuments();
 

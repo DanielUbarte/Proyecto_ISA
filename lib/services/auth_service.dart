@@ -1,10 +1,12 @@
 import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/user_model.dart';
+import 'api/api_client.dart';
+import 'settings_service.dart';
 
 /// Servicio de Autenticación y Autorización basada en Roles (RBAC).
-/// Gestiona la diferenciación estricta entre estudiantes y docentes autorizados,
-/// persistencia de sesión con SharedPreferences y control de accesos.
+/// Se integra progresivamente con el backend REST (PostgreSQL) mediante HTTP
+/// manteniendo respaldo offline en SharedPreferences.
 class AuthService {
   static final AuthService _instance = AuthService._internal();
   factory AuthService() => _instance;
@@ -12,6 +14,8 @@ class AuthService {
 
   static const String _sessionKey = 'ph_auth_user_session_v1';
   static const String _usersRegistryKey = 'ph_users_registry_v1';
+
+  final ApiClient _api = ApiClient();
 
   UserModel? _currentUser = UserModel.mock();
   bool _isSessionLoaded = false;
@@ -21,7 +25,7 @@ class AuthService {
   bool get isTeacher => _currentUser?.isTeacher ?? false;
   bool get isStudent => _currentUser?.isStudent ?? false;
 
-  // Credenciales autorizadas para docentes institucionales MEDUCA / Panamá Histórica
+  // Credenciales autorizadas para docentes institucionales MEDUCA / Panamá Histórica (respaldo offline)
   static final Map<String, _CredentialAccount> _authorizedTeachers = {
     'profesor.historica@meduca.gob.pa': _CredentialAccount(
       password: '12345678',
@@ -52,7 +56,7 @@ class AuthService {
     ),
   };
 
-  // Credenciales predeterminadas para estudiantes
+  // Credenciales predeterminadas para estudiantes (respaldo offline)
   static final Map<String, _CredentialAccount> _defaultStudents = {
     'estudiante@academia.pa': const _CredentialAccount(
       password: '12345678',
@@ -75,37 +79,72 @@ class AuthService {
     ),
   };
 
-  /// Carga la sesión persistida desde SharedPreferences al iniciar la aplicación.
+  /// Carga la sesión persistida desde SharedPreferences y sincroniza con el backend si hay token activo.
   Future<UserModel?> loadSession() async {
-    if (_isSessionLoaded && _currentUser != null) return _currentUser;
+    await _api.loadToken();
 
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final userJson = prefs.getString(_sessionKey);
+    if (!_isSessionLoaded || _currentUser == null) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final userJson = prefs.getString(_sessionKey);
 
-      if (userJson != null && userJson.isNotEmpty) {
-        final Map<String, dynamic> data = jsonDecode(userJson);
-        _currentUser = UserModel.fromJson(data);
+        if (userJson != null && userJson.isNotEmpty) {
+          final Map<String, dynamic> data = jsonDecode(userJson);
+          _currentUser = UserModel.fromJson(data);
+        }
+      } catch (_) {}
+    }
+
+    if (_api.isBackendAvailable && _api.hasToken) {
+      try {
+        final data = await _api.get('/api/auth/me');
+        if (data is Map<String, dynamic> && data['user'] is Map<String, dynamic>) {
+          _currentUser = UserModel.fromJson(data['user'] as Map<String, dynamic>);
+          await _saveSession(_currentUser!);
+          if (data['settings'] is Map<String, dynamic>) {
+            await SettingsService()
+                .applyRemoteSettings(data['settings'] as Map<String, dynamic>);
+          }
+        }
+      } on ApiServerException {
+        // Sesión revocada o inválida en el servidor: conservar limpieza de token hecha por ApiClient
+      } on ApiNetworkException {
+        // Sin conexión al backend: mantener sesión local offline
       }
-    } catch (_) {}
+    }
 
     _isSessionLoaded = true;
     return _currentUser;
   }
 
-  /// Inicia sesión general (tanto para estudiantes como docentes).
-  /// Dirige automáticamente según el rol autenticado.
+  /// Inicia sesión general (estudiantes y docentes).
   Future<UserModel> signIn({
     required String email,
     required String password,
   }) async {
-    await Future.delayed(const Duration(milliseconds: 300));
     final cleanEmail = email.trim().toLowerCase();
     final cleanPass = password.trim();
 
     if (cleanEmail.isEmpty || cleanPass.isEmpty) {
       throw Exception('Por favor ingrese correo y contraseña.');
     }
+
+    if (_api.isBackendAvailable) {
+      try {
+        final data = await _api.post(
+          '/api/auth/login',
+          body: {'email': cleanEmail, 'password': cleanPass},
+          requireAuthToken: false,
+        );
+        return await _applyRemoteAuthPayload(data);
+      } on ApiServerException catch (e) {
+        throw Exception(e.message);
+      } on ApiNetworkException {
+        // Fallback automático a verificación offline cuando no hay red
+      }
+    }
+
+    await Future.delayed(const Duration(milliseconds: 300));
 
     // 1. Comprobar si corresponde a un docente institucional autorizado
     if (_authorizedTeachers.containsKey(cleanEmail)) {
@@ -153,13 +192,10 @@ class AuthService {
   }
 
   /// Inicia sesión exclusivo para DOCENTES.
-  /// Comprueba credenciales y verifica explícitamente que la cuenta tenga rol docente.
-  /// No permite acceso a cuentas con rol de estudiante.
   Future<UserModel> signInTeacher({
     required String email,
     required String password,
   }) async {
-    await Future.delayed(const Duration(milliseconds: 300));
     final cleanEmail = email.trim().toLowerCase();
     final cleanPass = password.trim();
 
@@ -167,14 +203,29 @@ class AuthService {
       throw Exception('Por favor ingrese correo y contraseña.');
     }
 
-    // Si es un estudiante intentando ingresar por el acceso docente
+    if (_api.isBackendAvailable) {
+      try {
+        final data = await _api.post(
+          '/api/auth/teacher/login',
+          body: {'email': cleanEmail, 'password': cleanPass},
+          requireAuthToken: false,
+        );
+        return await _applyRemoteAuthPayload(data);
+      } on ApiServerException catch (e) {
+        throw Exception(e.message);
+      } on ApiNetworkException {
+        // Fallback offline cuando no hay conectividad al servidor
+      }
+    }
+
+    await Future.delayed(const Duration(milliseconds: 300));
+
     if (_defaultStudents.containsKey(cleanEmail)) {
       throw Exception(
         'Acceso denegado: Esta cuenta pertenece al rol de Estudiante. Utilice el acceso para estudiantes.',
       );
     }
 
-    // Verificar en lista de docentes autorizados
     if (_authorizedTeachers.containsKey(cleanEmail)) {
       final cred = _authorizedTeachers[cleanEmail]!;
       if (cred.password != cleanPass) {
@@ -185,7 +236,6 @@ class AuthService {
       return _currentUser!;
     }
 
-    // Comprobar formato institucional de docente
     if (cleanEmail.endsWith('@meduca.gob.pa') ||
         cleanEmail.endsWith('@meduca.edu.pa') ||
         cleanEmail.contains('docente') ||
@@ -204,21 +254,42 @@ class AuthService {
   }
 
   /// Registro exclusivo de estudiantes.
-  /// Por seguridad institucional, no permite la autoasignación del rol docente.
   Future<UserModel> register({
     required String name,
     required String email,
     required String password,
     required String grade,
   }) async {
-    await Future.delayed(const Duration(milliseconds: 400));
     final cleanEmail = email.trim().toLowerCase();
 
     if (email.isEmpty || password.isEmpty || name.isEmpty) {
       throw Exception('Todos los campos son obligatorios.');
     }
 
-    // Se asigna SIEMPRE y de manera forzosa el rol de estudiante
+    if (_api.isBackendAvailable) {
+      try {
+        final data = await _api.post(
+          '/api/auth/register',
+          body: {
+            'name': name.trim(),
+            'email': cleanEmail,
+            'password': password,
+            'grade': grade,
+          },
+          requireAuthToken: false,
+        );
+        final remoteUser = await _applyRemoteAuthPayload(data);
+        await _saveRegisteredStudent(cleanEmail, password, remoteUser);
+        return remoteUser;
+      } on ApiServerException catch (e) {
+        throw Exception(e.message);
+      } on ApiNetworkException {
+        // Fallback offline si el servidor no está disponible
+      }
+    }
+
+    await Future.delayed(const Duration(milliseconds: 400));
+
     final newStudent = UserModel(
       id: 'usr_${DateTime.now().millisecondsSinceEpoch}',
       name: name.trim(),
@@ -229,7 +300,7 @@ class AuthService {
       levelTitle: 'Historiador Inicial Nivel 1',
       deviceInUse: 'Dispositivo Estudiantil',
       avatarUrl: '',
-      role: UserRole.student, // Estudiante estricto
+      role: UserRole.student,
     );
 
     await _saveRegisteredStudent(cleanEmail, password, newStudent);
@@ -238,7 +309,7 @@ class AuthService {
     return _currentUser!;
   }
 
-  /// Actualiza perfil de usuario
+  /// Actualiza perfil de usuario localmente y sincroniza con PostgreSQL si hay sesión remota.
   void updateProfile({String? name, String? email, String? avatarUrl}) {
     if (_currentUser != null) {
       _currentUser = _currentUser!.copyWith(
@@ -247,17 +318,53 @@ class AuthService {
         avatarUrl: avatarUrl,
       );
       _saveSession(_currentUser!);
+
+      if (_api.isBackendAvailable && _api.hasToken) {
+        _api.put('/api/users/me', body: {
+          if (name != null) 'name': name,
+          if (email != null) 'email': email,
+          if (avatarUrl != null) 'avatarUrl': avatarUrl,
+        }).catchError((_) => null);
+      }
     }
   }
 
-  /// Cierra la sesión activa y elimina los datos de sesión local.
+  /// Cierra la sesión activa en el backend (revocación) y elimina los datos locales.
   Future<void> signOut() async {
+    if (_api.isBackendAvailable && _api.hasToken) {
+      try {
+        await _api.post('/api/auth/logout');
+      } catch (_) {}
+    }
+    await _api.saveToken(null);
+
     await Future.delayed(const Duration(milliseconds: 150));
     _currentUser = null;
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove(_sessionKey);
     } catch (_) {}
+  }
+
+  Future<UserModel> _applyRemoteAuthPayload(dynamic data) async {
+    if (data is! Map<String, dynamic> || data['user'] is! Map<String, dynamic>) {
+      throw Exception('Respuesta de autenticación inválida del servidor.');
+    }
+    final token = data['token'] as String?;
+    if (token != null && token.isNotEmpty) {
+      await _api.saveToken(token);
+    }
+    final user = UserModel.fromJson(data['user'] as Map<String, dynamic>);
+    _currentUser = user;
+    _isSessionLoaded = true;
+    await _saveSession(user);
+
+    if (data['settings'] is Map<String, dynamic>) {
+      await SettingsService()
+          .applyRemoteSettings(data['settings'] as Map<String, dynamic>);
+    }
+
+    return user;
   }
 
   Future<void> _saveSession(UserModel user) async {

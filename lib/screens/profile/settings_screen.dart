@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import '../../app/app.dart';
 import '../../app/theme.dart';
+import '../../services/api/api_client.dart';
+import '../../services/api/api_config.dart';
+import '../../services/settings_service.dart';
 import '../../widgets/app_logo_leading.dart';
 import '../../widgets/custom_button.dart';
 
@@ -12,15 +15,42 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
+  final SettingsService _settingsService = SettingsService();
+  final ApiClient _apiClient = ApiClient();
+
   bool _notificationsEnabled = true;
   bool _autoDownloadWifi = true;
   bool _highQualityAR = true;
   late bool _darkMode;
+  bool _checkingServer = false;
+  bool? _serverConnected;
 
   @override
   void initState() {
     super.initState();
     _darkMode = PanamaHistoricaApp.themeNotifier.value == ThemeMode.dark;
+    _loadPersistedSettings();
+  }
+
+  Future<void> _loadPersistedSettings() async {
+    final s = await _settingsService.loadSettings(fetchRemote: true);
+    if (mounted) {
+      setState(() {
+        _notificationsEnabled = s.notificationsEnabled;
+        _autoDownloadWifi = s.autoDownloadWifi;
+        _darkMode = s.darkMode;
+      });
+    }
+  }
+
+  Future<void> _saveSettings() async {
+    await _settingsService.updateSettings(
+      _settingsService.current.copyWith(
+        notificationsEnabled: _notificationsEnabled,
+        autoDownloadWifi: _autoDownloadWifi,
+        darkMode: _darkMode,
+      ),
+    );
   }
 
   void _toggleDarkMode(bool value) {
@@ -29,6 +59,75 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
     PanamaHistoricaApp.themeNotifier.value =
         value ? ThemeMode.dark : ThemeMode.light;
+    _saveSettings();
+  }
+
+  Future<void> _configureBackendUrlDialog() async {
+    final ctrl = TextEditingController(
+      text: ApiConfig.baseUrl.isNotEmpty
+          ? ApiConfig.baseUrl
+          : ApiConfig.suggestedLanUrl,
+    );
+    final saved = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Servidor Institucional (API REST)'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Para probar desde un teléfono Android físico en la misma red Wi-Fi, utilice la IP local de Windows (ej. http://192.168.1.9:8080).',
+              style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctrl,
+              decoration: const InputDecoration(
+                labelText: 'URL del Backend HTTP',
+                hintText: ApiConfig.suggestedLanUrl,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancelar'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(context, ctrl.text.trim()),
+            child: const Text('Guardar y Probar'),
+          ),
+        ],
+      ),
+    );
+
+    if (saved != null) {
+      await ApiConfig.saveBaseUrl(saved);
+      await _checkServerConnection();
+    }
+  }
+
+  Future<void> _checkServerConnection() async {
+    setState(() => _checkingServer = true);
+    final ok = await _apiClient.checkHealth();
+    if (mounted) {
+      setState(() {
+        _checkingServer = false;
+        _serverConnected = ok;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            ok
+                ? 'Conectado al backend y PostgreSQL correctamente.'
+                : 'Sin conexión al backend (${ApiConfig.baseUrl.isEmpty ? "no configurado" : ApiConfig.baseUrl}). Modo offline activo.',
+          ),
+          backgroundColor: ok ? AppColors.forestGreen : AppColors.logoGoldDark,
+        ),
+      );
+    }
   }
 
   void _showTermsAndConditions(BuildContext context) {
@@ -300,8 +399,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       subtitle: const Text(
                           'Recibir avisos sobre nuevos módulos y tareas'),
                       value: _notificationsEnabled,
-                      onChanged: (val) =>
-                          setState(() => _notificationsEnabled = val),
+                      onChanged: (val) {
+                        setState(() => _notificationsEnabled = val);
+                        _saveSettings();
+                      },
                     ),
                     const Divider(height: 1),
                     SwitchListTile(
@@ -311,7 +412,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           style: TextStyle(fontWeight: FontWeight.bold)),
                       subtitle: const Text('Guardar contenido offline sin consumir datos'),
                       value: _autoDownloadWifi,
-                      onChanged: (val) => setState(() => _autoDownloadWifi = val),
+                      onChanged: (val) {
+                        setState(() => _autoDownloadWifi = val);
+                        _saveSettings();
+                      },
                     ),
                     const Divider(height: 1),
                     SwitchListTile(
@@ -432,6 +536,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       subtitle: const Text('Tratamiento y protección de datos', style: TextStyle(fontSize: 11, color: AppColors.textMuted)),
                       trailing: const Icon(Icons.arrow_forward_ios, size: 16),
                       onTap: () => _showPrivacyPolicy(context),
+                    ),
+                    const Divider(height: 1),
+                    ListTile(
+                      title: const Text('Servidor Institucional (PostgreSQL API)'),
+                      subtitle: Text(
+                        ApiConfig.baseUrl.isNotEmpty
+                            ? '${ApiConfig.baseUrl}${_serverConnected == true ? " • En línea" : (_serverConnected == false ? " • Offline" : "")}'
+                            : 'Modo offline local (toque para configurar IP LAN)',
+                        style: const TextStyle(fontSize: 11, color: AppColors.textMuted),
+                      ),
+                      trailing: _checkingServer
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.dns_outlined, size: 18, color: AppColors.logoNavy),
+                      onTap: _configureBackendUrlDialog,
                     ),
                   ],
                 ),

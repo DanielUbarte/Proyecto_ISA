@@ -75,7 +75,7 @@ class _TeacherEvaluationsScreenState extends State<TeacherEvaluationsScreen>
     await _storageService.initialize();
 
     final evals = await _storageService.getAllEvaluations();
-    final students = _studentService.getStudents();
+    final students = await _studentService.fetchStudentsFromBackend();
 
     if (mounted) {
       setState(() {

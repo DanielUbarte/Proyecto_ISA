@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/academic_evaluation_model.dart';
+import 'api/api_client.dart';
 import 'student_tracking_service.dart';
 
 /// Servicio de persistencia y analítica para las evaluaciones y reportes académicos.
@@ -16,6 +17,7 @@ class EvaluationStorageService {
   static int _idCounter = 0;
 
   final StudentTrackingService _studentService = StudentTrackingService();
+  final ApiClient _api = ApiClient();
 
   List<AcademicEvaluationModel> _evaluations = [];
   bool _isInitialized = false;
@@ -51,6 +53,27 @@ class EvaluationStorageService {
     }
 
     _isInitialized = true;
+    await refreshFromBackend();
+  }
+
+  /// Sincroniza resultados académicos desde PostgreSQL vía `GET /api/results`.
+  Future<void> refreshFromBackend() async {
+    if (!_api.isBackendAvailable || !_api.hasToken) return;
+    try {
+      final data = await _api.get('/api/results');
+      if (data is List) {
+        final remoteList = data
+            .whereType<Map<String, dynamic>>()
+            .map(AcademicEvaluationModel.fromJson)
+            .toList();
+        if (remoteList.isNotEmpty) {
+          _evaluations = remoteList;
+          await _persistEvaluations();
+        }
+      }
+    } catch (_) {
+      // Mantiene datos locales sin errores en modo offline
+    }
   }
 
   /// Obtiene la lista completa de evaluaciones registradas.
@@ -126,12 +149,13 @@ class EvaluationStorageService {
       );
       _evaluations[existingIndex] = updated;
       await _persistEvaluations();
+      await _syncSaveRemote(updated);
       return updated;
     }
 
     // 3. Crear nuevo registro
     final newId = 'eval_${now.microsecondsSinceEpoch}_${++_idCounter}';
-    final evaluation = AcademicEvaluationModel(
+    var evaluation = AcademicEvaluationModel(
       id: newId,
       studentId: studentId,
       studentName: studentName,
@@ -149,7 +173,37 @@ class EvaluationStorageService {
 
     _evaluations.add(evaluation);
     await _persistEvaluations();
+    evaluation = await _syncSaveRemote(evaluation);
     return evaluation;
+  }
+
+  Future<AcademicEvaluationModel> _syncSaveRemote(
+      AcademicEvaluationModel eval) async {
+    if (!_api.isBackendAvailable || !_api.hasToken) return eval;
+    try {
+      final remote = await _api.post('/api/results', body: {
+        'studentId': eval.studentId,
+        'moduleId': eval.moduleId,
+        'sectionTitle': eval.sectionTitle,
+        'activityTitle': eval.activityTitle,
+        'score': eval.score,
+        'observations': eval.observations,
+      });
+      if (remote is Map<String, dynamic> && remote['id'] is String) {
+        final synced = AcademicEvaluationModel.fromJson(remote);
+        final idx = _evaluations.indexWhere((e) => e.id == eval.id);
+        if (idx != -1) {
+          _evaluations[idx] = synced;
+          await _persistEvaluations();
+        }
+        return synced;
+      }
+    } on ApiServerException catch (e) {
+      throw Exception(e.message);
+    } on ApiNetworkException {
+      // Mantiene respaldo local offline
+    }
+    return eval;
   }
 
   /// Actualiza una evaluación existente.
@@ -167,6 +221,19 @@ class EvaluationStorageService {
 
     _evaluations[index] = updated;
     await _persistEvaluations();
+
+    if (_api.isBackendAvailable && _api.hasToken) {
+      try {
+        await _api.put('/api/results/${updated.id}', body: {
+          'score': updated.score,
+          'observations': updated.observations,
+        });
+      } on ApiServerException catch (e) {
+        throw Exception(e.message);
+      } on ApiNetworkException {
+        // Conserva actualización local offline
+      }
+    }
     return updated;
   }
 
@@ -175,6 +242,12 @@ class EvaluationStorageService {
     if (!_isInitialized) await initialize();
     _evaluations.removeWhere((e) => e.id == evalId);
     await _persistEvaluations();
+
+    if (_api.isBackendAvailable && _api.hasToken) {
+      try {
+        await _api.delete('/api/results/$evalId');
+      } catch (_) {}
+    }
   }
 
   /// Aplica filtros a la lista de evaluaciones para el módulo de reportes.

@@ -5,6 +5,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:syncfusion_flutter_pdf/pdf.dart';
 import '../models/document_model.dart';
+import 'api/api_client.dart';
 import 'rag/document_indexer_service.dart';
 
 /// Servicio de almacenamiento persistente y gestión de documentos educativos.
@@ -20,6 +21,7 @@ class DocumentStorageService {
   static int _idCounter = 0;
 
   final DocumentIndexerService _indexerService = DocumentIndexerService();
+  final ApiClient _api = ApiClient();
 
   List<EducationalDocumentModel> _documents = [];
   bool _isInitialized = false;
@@ -56,9 +58,42 @@ class DocumentStorageService {
 
     _isInitialized = true;
 
+    // Sincronizar con PostgreSQL vía API REST si hay conexión y sesión autenticada
+    await syncFromBackend();
+
     // Asegurar que los documentos publicados queden indexados en el Historiador IA
     for (final doc in _documents.where((d) => d.isPublished && !d.isIndexed)) {
       await indexDocumentForAI(doc.id);
+    }
+  }
+
+  /// Sincroniza el catálogo documental desde PostgreSQL conservando rutas físicas locales.
+  Future<void> syncFromBackend() async {
+    if (!_api.isBackendAvailable || !_api.hasToken) return;
+    try {
+      final data = await _api.get('/api/documents');
+      if (data is List) {
+        for (final item in data) {
+          if (item is Map<String, dynamic>) {
+            final remote = EducationalDocumentModel.fromJson(item);
+            final existingIdx = _documents.indexWhere((d) => d.id == remote.id);
+            if (existingIdx != -1) {
+              final existing = _documents[existingIdx];
+              _documents[existingIdx] = remote.copyWith(
+                filePath: existing.filePath.isNotEmpty
+                    ? existing.filePath
+                    : remote.filePath,
+                extractedText: existing.extractedText,
+              );
+            } else {
+              _documents.add(remote);
+            }
+          }
+        }
+        await _persistDocuments();
+      }
+    } catch (_) {
+      // Mantiene copia local en modo offline
     }
   }
 
@@ -215,6 +250,37 @@ class DocumentStorageService {
       doc = await indexDocumentForAI(doc.id) ?? doc;
     }
 
+    if (_api.isBackendAvailable && _api.hasToken) {
+      try {
+        final remote = await _api.post('/api/documents', body: {
+          'title': doc.title,
+          'description': doc.description,
+          'author': doc.author,
+          'moduleId': doc.moduleId,
+          'sectionTitle': doc.sectionTitle,
+          'fileName': doc.fileName,
+          'filePath': doc.filePath,
+          'fileSizeBytes': doc.fileSizeBytes,
+          'status': doc.status.name,
+        });
+        if (remote is Map<String, dynamic> && remote['id'] is String) {
+          final remoteId = remote['id'] as String;
+          final idx = _documents.indexWhere((d) => d.id == doc.id);
+          if (idx != -1) {
+            doc = doc.copyWith(id: remoteId);
+            _documents[idx] = doc;
+            await _persistDocuments();
+          }
+        }
+      } on ApiServerException catch (e) {
+        _documents.removeWhere((d) => d.id == doc.id);
+        await _persistDocuments();
+        throw Exception(e.message);
+      } on ApiNetworkException {
+        // Conserva respaldo local offline sin error
+      }
+    }
+
     return doc;
   }
 
@@ -233,6 +299,17 @@ class DocumentStorageService {
 
     _documents[index] = updated;
     await _persistDocuments();
+
+    if (_api.isBackendAvailable && _api.hasToken) {
+      try {
+        await _api.put('/api/documents/${updated.id}', body: {
+          'title': updated.title,
+          'description': updated.description,
+          'author': updated.author,
+          'status': updated.status.name,
+        });
+      } catch (_) {}
+    }
 
     if (updated.isPublished && !updated.isIndexed) {
       await indexDocumentForAI(updated.id);
@@ -273,6 +350,14 @@ class DocumentStorageService {
     _documents[index] = updated;
     await _persistDocuments();
 
+    if (_api.isBackendAvailable && _api.hasToken) {
+      try {
+        await _api.patch('/api/documents/$documentId/status', body: {
+          'status': newStatus.name,
+        });
+      } catch (_) {}
+    }
+
     if (newStatus == DocumentPublicationStatus.published) {
       final indexed = await indexDocumentForAI(documentId);
       return indexed ?? updated;
@@ -307,6 +392,12 @@ class DocumentStorageService {
 
     _documents.removeAt(index);
     await _persistDocuments();
+
+    if (_api.isBackendAvailable && _api.hasToken) {
+      try {
+        await _api.delete('/api/documents/$documentId');
+      } catch (_) {}
+    }
   }
 
   /// Extrae el texto del documento e indexa sus fragmentos en el motor RAG del Historiador IA.

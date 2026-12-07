@@ -1,12 +1,14 @@
 import '../models/student_tracking_model.dart';
+import 'api/api_client.dart';
 
 /// Servicio centralizado de seguimiento y directorio de estudiantes.
-/// Reutilizado de forma unificada tanto por el módulo de Seguimiento como por Evaluación.
-/// Permite calcular métricas reales de grupo e individuales sin datos ficticios.
+/// Integra datos reales desde PostgreSQL vía API HTTP manteniendo respaldo local offline.
 class StudentTrackingService {
   static final StudentTrackingService _instance = StudentTrackingService._internal();
   factory StudentTrackingService() => _instance;
   StudentTrackingService._internal();
+
+  final ApiClient _api = ApiClient();
 
   final List<StudentTrackingModel> _students = [
     const StudentTrackingModel(
@@ -190,6 +192,116 @@ class StudentTrackingService {
       ],
     ),
   ];
+
+  /// Sincroniza la lista de estudiantes desde PostgreSQL vía `GET /api/students`.
+  Future<List<StudentTrackingModel>> fetchStudentsFromBackend() async {
+    if (_api.isBackendAvailable && _api.hasToken) {
+      try {
+        final data = await _api.get('/api/students');
+        if (data is List) {
+          for (final item in data) {
+            if (item is Map<String, dynamic>) {
+              final remote = _mergeWithExisting(item);
+              final idx = _students.indexWhere((s) => s.id == remote.id);
+              if (idx != -1) {
+                _students[idx] = remote;
+              } else {
+                _students.add(remote);
+              }
+            }
+          }
+        }
+      } catch (_) {
+        // Conserva directorio local en modo offline
+      }
+    }
+    return getStudents();
+  }
+
+  /// Consulta la ficha detallada de seguimiento de un estudiante desde PostgreSQL.
+  Future<StudentTrackingModel?> fetchStudentDetailFromBackend(
+      String studentId) async {
+    if (_api.isBackendAvailable && _api.hasToken) {
+      try {
+        final data = await _api.get('/api/students/$studentId');
+        if (data is Map<String, dynamic>) {
+          final merged = _mergeWithExisting(data);
+          final idx = _students.indexWhere((s) => s.id == merged.id);
+          if (idx != -1) {
+            _students[idx] = merged;
+          } else {
+            _students.add(merged);
+          }
+          return merged;
+        }
+      } catch (_) {}
+    }
+    return getStudentById(studentId);
+  }
+
+  StudentTrackingModel _mergeWithExisting(Map<String, dynamic> remote) {
+    final id = remote['id'] as String;
+    final existing = getStudentById(id);
+
+    final consulted = <String>[
+      if (remote['readingProgress'] is List)
+        ...(remote['readingProgress'] as List)
+            .whereType<Map<String, dynamic>>()
+            .map((r) => r['documentTitle'] as String? ?? '')
+            .where((t) => t.isNotEmpty),
+    ];
+
+    final acts = <String>[
+      if (remote['activities'] is List)
+        ...(remote['activities'] as List)
+            .whereType<Map<String, dynamic>>()
+            .map((a) => a['title'] as String? ?? '')
+            .where((t) => t.isNotEmpty),
+    ];
+
+    return StudentTrackingModel(
+      id: id,
+      name: remote['name'] as String? ?? existing?.name ?? '',
+      email: remote['email'] as String? ?? existing?.email ?? '',
+      grade: remote['grade'] as String? ?? existing?.grade ?? '11° Grado',
+      section: remote['section'] as String? ?? existing?.section ?? 'Sección A',
+      progress: (remote['progress'] as num?)?.toDouble() ??
+          existing?.progress ??
+          0.0,
+      studyHours: remote['studyHours'] as String? ??
+          existing?.studyHours ??
+          '0.0h',
+      lastActive: _formatTimestampOrFallback(
+        remote['lastActive'] as String?,
+        existing?.lastActive ?? 'Reciente',
+      ),
+      status: remote['status'] as String? ?? existing?.status ?? 'Activo',
+      activeModule: remote['activeModule'] as String? ??
+          existing?.activeModule ??
+          'Panamá Contemporánea',
+      documentsRead: (remote['documentsRead'] as num?)?.toInt() ??
+          existing?.documentsRead ??
+          0,
+      completedModules: existing?.completedModules ?? const [],
+      pendingModules: existing?.pendingModules ?? const [],
+      moduleProgress: existing?.moduleProgress ?? const {},
+      pendingSections: existing?.pendingSections ?? const [],
+      recentActivities: acts.isNotEmpty
+          ? acts
+          : (existing?.recentActivities ?? const []),
+      consultedDocuments: consulted.isNotEmpty
+          ? consulted
+          : (existing?.consultedDocuments ?? const []),
+      historianInquiries: existing?.historianInquiries ?? const [],
+    );
+  }
+
+  String _formatTimestampOrFallback(String? iso, String fallback) {
+    if (iso == null || iso.isEmpty) return fallback;
+    final dt = DateTime.tryParse(iso)?.toLocal();
+    if (dt == null) return fallback;
+    return '${dt.day.toString().padLeft(2, '0')}/${dt.month.toString().padLeft(2, '0')}/${dt.year}';
+  }
 
   /// Obtiene la lista completa de estudiantes asignados al docente.
   List<StudentTrackingModel> getStudents() {

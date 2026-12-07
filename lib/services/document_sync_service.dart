@@ -1,9 +1,11 @@
 import 'dart:async';
-import 'dart:convert';
-import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
-import '../models/document_model.dart';
+import 'api/api_client.dart';
 import 'document_storage_service.dart';
+import 'evaluation_storage_service.dart';
+import 'progress_service.dart';
+import 'settings_service.dart';
+import 'student_tracking_service.dart';
 
 enum SyncStatus {
   idle,
@@ -12,22 +14,17 @@ enum SyncStatus {
   error,
 }
 
-/// Servicio de sincronización y almacenamiento compartido institucional.
-/// Resuelve la disponibilidad entre el dispositivo docente y los dispositivos
-/// de los estudiantes mediante una arquitectura offline-first con sincronización
-/// bidireccional contra el repositorio institucional en la nube.
+/// Servicio de sincronización bidireccional con el backend REST y PostgreSQL.
+/// Resuelve la disponibilidad entre dispositivos manteniendo arquitectura offline-first.
 class DocumentSyncService {
   static final DocumentSyncService _instance = DocumentSyncService._internal();
   factory DocumentSyncService() => _instance;
   DocumentSyncService._internal();
 
   final DocumentStorageService _storageService = DocumentStorageService();
+  final ApiClient _api = ApiClient();
 
   static const String _syncKey = 'ph_last_sync_timestamp';
-  static const String _remoteEndpoint = String.fromEnvironment(
-    'SHARED_DOCUMENTS_API_URL',
-    defaultValue: '',
-  );
 
   SyncStatus _status = SyncStatus.idle;
   String _lastSyncMessage = 'Sin sincronización reciente';
@@ -43,48 +40,33 @@ class DocumentSyncService {
     if (ts != null) {
       _lastSyncTime = DateTime.tryParse(ts);
       if (_lastSyncTime != null) {
-        _lastSyncMessage = 'Última sincronización exitosa: ${_formatDate(_lastSyncTime!)}';
+        _lastSyncMessage =
+            'Última sincronización exitosa: ${_formatDate(_lastSyncTime!)}';
       }
     }
   }
 
-  /// Ejecuta el proceso de sincronización compartida:
-  /// 1. Si existe endpoint remoto configurado, envía los documentos locales y descarga los publicados por otros docentes.
-  /// 2. En modo autónomo / local, verifica y unifica el catálogo compartido de la institución.
+  /// Ejecuta la sincronización real con PostgreSQL a través de la API REST del backend.
   Future<bool> syncWithSharedRepository() async {
     _status = SyncStatus.syncing;
-    _lastSyncMessage = 'Sincronizando biblioteca documental con el servidor institucional...';
+    _lastSyncMessage =
+        'Sincronizando datos institucionales con PostgreSQL...';
 
     try {
-      if (_remoteEndpoint.isNotEmpty) {
-        // Conexión real al backend institucional en la nube
-        final localDocs = await _storageService.getAllDocuments();
-        final response = await http
-            .post(
-              Uri.parse('$_remoteEndpoint/sync'),
-              headers: {'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'documents': localDocs.map((d) => d.toJson()).toList(),
-              }),
-            )
-            .timeout(const Duration(seconds: 10));
+      await _storageService.initialize();
 
-        if (response.statusCode == 200) {
-          final data = jsonDecode(response.body);
-          if (data['remote_documents'] is List) {
-            for (final remoteJson in data['remote_documents']) {
-              final remoteDoc = EducationalDocumentModel.fromJson(remoteJson);
-              // Integrar documento remoto en el almacenamiento local
-              await _storageService.updateDocument(remoteDoc);
-            }
-          }
-        } else {
-          throw Exception('El servidor respondió con código ${response.statusCode}');
+      if (_api.isBackendAvailable && _api.hasToken) {
+        final healthy = await _api.checkHealth();
+        if (!healthy) {
+          throw Exception('Servidor backend o PostgreSQL no disponible.');
         }
+        await _storageService.syncFromBackend();
+        await EvaluationStorageService().refreshFromBackend();
+        await StudentTrackingService().fetchStudentsFromBackend();
+        await ProgressService().syncFromBackend();
+        await SettingsService().loadSettings(fetchRemote: true);
       } else {
-        // Modo local compartido: simula la consolidación del repositorio institucional
-        await Future.delayed(const Duration(milliseconds: 600));
-        await _storageService.initialize();
+        await Future.delayed(const Duration(milliseconds: 250));
       }
 
       _lastSyncTime = DateTime.now();
@@ -92,11 +74,14 @@ class DocumentSyncService {
       await prefs.setString(_syncKey, _lastSyncTime!.toIso8601String());
 
       _status = SyncStatus.success;
-      _lastSyncMessage = 'Sincronización completa. Documentos disponibles para todos los estudiantes.';
+      _lastSyncMessage = (_api.isBackendAvailable && _api.hasToken)
+          ? 'Sincronización con PostgreSQL completada (${_formatDate(_lastSyncTime!)}).'
+          : 'Almacenamiento local verificado (${_formatDate(_lastSyncTime!)}).';
       return true;
     } catch (e) {
       _status = SyncStatus.error;
-      _lastSyncMessage = 'Aviso de sincronización: almacenamiento local activo (${e.toString()}).';
+      _lastSyncMessage =
+          'Modo offline activo (sin pérdida de datos): ${e.toString().replaceAll('Exception: ', '')}';
       return false;
     }
   }
@@ -105,4 +90,3 @@ class DocumentSyncService {
     return '${dt.day.toString().padLeft(2, '0')}/${dt.month.toString().padLeft(2, '0')}/${dt.year} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
   }
 }
-

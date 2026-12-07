@@ -4,4 +4,6 @@
          to allow setting breakpoints, to provide hot reload, etc.
     -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Permite comunicación HTTP en red local LAN durante pruebas en dispositivo físico debug -->
+    <application android:usesCleartextTraffic="true"/>
 </manifest>
